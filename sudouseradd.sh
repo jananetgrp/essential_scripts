@@ -24,27 +24,28 @@ if [[ -z "$username" ]]; then
 fi
 
 # Check if a user with that name already exists.
-# The 'id' command checks for a user; we use a silent redirection to check for success.
 if id "$username" &>/dev/null; then
-    echo "Error: User '$username' already exists. Exiting."
-    exit 1
+    echo "User '$username' already exists."
+    read -p "Do you want to reset the password for '$username'? [y/N] " reset_confirm
+    if [[ "$reset_confirm" =~ ^[Yy]$ ]]; then
+        echo "Resetting password for '$username'..."
+        passwd "$username"
+    fi
+else
+    # --- Main Logic ---
+    # 1. Create the new user.
+    #    -m: Creates the user's home directory (/home/$username).
+    #    -s /bin/bash: Sets the default shell to Bash.
+    echo "Creating user '$username'..."
+    useradd -m -s /bin/bash "$username"
+    
+    # 2. Set the password for the new user.
+    echo "Setting password for '$username'..."
+    passwd "$username"
 fi
-
-# --- Main Logic ---
-# 1. Create the new user.
-#    -m: Creates the user's home directory (/home/$username).
-#    -s /bin/bash: Sets the default shell to Bash.
-echo "Creating user '$username'..."
-useradd -m -s /bin/bash "$username"
-
-# 2. Set the password for the new user.
-#    The 'passwd' command prompts for a password and a confirmation.
-echo "Setting password for '$username'..."
-passwd "$username"
 
 # 3. Add the user to the 'sudo' group.
 #    On most Debian/Ubuntu-based systems, this group is 'sudo'.
-#    On other systems like RHEL/CentOS, it might be 'wheel'.
 #    -aG: Appends the user (-a) to the specified supplementary group (-G).
 echo "Adding '$username' to the 'sudo' group..."
 usermod -aG sudo "$username"
