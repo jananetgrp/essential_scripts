@@ -1,114 +1,124 @@
 #!/bin/bash
+# Copies kubeconfig from one or more remote Kubernetes master nodes and merges
+# all contexts into ~/.kube/config on the local machine.
 
-# Script to copy kubeconfig from kubemaster to local workstation
-# Auto-detects master node via SSH
+set -uo pipefail
 
-# Variables
-
-# Variables
-
-# Variables
-DEFAULT_USER="ubuntu"
-REMOTE_KUBECONFIG_PATH_UBUNTU="/home/ubuntu/.kube/config"
-REMOTE_KUBECONFIG_PATH_JSINGAPE="/home/jsingape/.kube/config" # Assuming path based on user
 LOCAL_KUBECONFIG="$HOME/.kube/config"
 
-# Node Configuration: Map IP to User
-declare -A NODE_USERS
-NODE_USERS=( 
-    ["192.168.1.100"]="ubuntu" 
-    ["192.168.1.170"]="jsingape" 
+# Map remote node IP → SSH username. Uncomment / add entries as needed.
+declare -A NODE_USERS=(
+    ["10.0.0.181"]="ubuntu"
+#   ["192.168.1.170"]="jsingape"
 )
 
-# List of potential master nodes (derived from keys of the map)
-MASTER_NODES=("${!NODE_USERS[@]}")
+# ─────────────────────────────────────────────────────────────────────────────
 
-# Ensure local .kube directory exists
-mkdir -p $HOME/.kube
+remote_config_path() {
+    local user="$1"
+    if [ "$user" = "root" ]; then
+        echo "/etc/kubernetes/admin.conf"
+    else
+        echo "/home/${user}/.kube/config"
+    fi
+}
 
-echo "🔍 Scanning Kubernetes master nodes..."
+mkdir -p "$HOME/.kube"
+# Clear any inherited KUBECONFIG so kubectl reads only what we pass explicitly
+unset KUBECONFIG
 
-FIRST_MERGE=true
+echo "Scanning Kubernetes master nodes..."
 
-for NODE in "${MASTER_NODES[@]}"; do
+for NODE in "${!NODE_USERS[@]}"; do
     echo "--------------------------------------------------"
     echo "Checking $NODE..."
-    
-    CURRENT_USER="${NODE_USERS[$NODE]}"
-    if [ -z "$CURRENT_USER" ]; then
-        CURRENT_USER="$DEFAULT_USER"
+
+    USER="${NODE_USERS[$NODE]}"
+    REMOTE_PATH="$(remote_config_path "$USER")"
+    TEMP_CFG=$(mktemp "$HOME/.kube/kubeconfig.XXXXXX")
+
+    echo "  User : $USER"
+    echo "  Path : $REMOTE_PATH"
+
+    # ── Connectivity + existence check ──────────────────────────────────────
+    if ! ssh -o BatchMode=yes -o ConnectTimeout=5 "${USER}@${NODE}" \
+             "test -f ${REMOTE_PATH}" 2>/dev/null; then
+        echo "  No connectivity or kubeconfig not found — skipping."
+        rm -f "$TEMP_CFG"
+        continue
     fi
 
-    # Determine remote config path based on user (simple heuristic)
-    if [ "$CURRENT_USER" == "root" ]; then
-        REMOTE_KUBECONFIG="/etc/kubernetes/admin.conf"
-    elif [ "$CURRENT_USER" == "ubuntu" ]; then
-        REMOTE_KUBECONFIG="/home/ubuntu/.kube/config"
-    else
-         REMOTE_KUBECONFIG="/home/$CURRENT_USER/.kube/config"
+    # ── Download ────────────────────────────────────────────────────────────
+    if ! scp -q -o BatchMode=yes -o ConnectTimeout=5 \
+             "${USER}@${NODE}:${REMOTE_PATH}" "$TEMP_CFG"; then
+        echo "  SCP failed — skipping."
+        rm -f "$TEMP_CFG"
+        continue
     fi
 
-    # Temp file for this node's config
-    TEMP_CFG="$HOME/.kube/config.$NODE"
-    
-    echo "   User: $CURRENT_USER"
-    echo "   Path: $REMOTE_KUBECONFIG"
+    if [ ! -s "$TEMP_CFG" ]; then
+        echo "  Downloaded file is empty — skipping."
+        rm -f "$TEMP_CFG"
+        continue
+    fi
 
+    echo "  Downloaded kubeconfig."
 
-    if ssh -o BatchMode=yes -o ConnectTimeout=5 ${CURRENT_USER}@${NODE} "test -f ${REMOTE_KUBECONFIG}"; then
-        echo "✅ Found kubeconfig on $NODE. Downloading..."
-        scp -q -o BatchMode=yes -o ConnectTimeout=5 ${CURRENT_USER}@${NODE}:${REMOTE_KUBECONFIG} "${TEMP_CFG}"
-        
-        if [ -s "${TEMP_CFG}" ]; then
-            echo "🔧 Renaming context, cluster, and user to prevent collisions..."
-            
-            # Use sed to safely rename the entities in the isolated temp file
-            # Rename Cluster: kubernetes -> cluster-$NODE
-            sed -i "s/name: kubernetes$/name: cluster-$NODE/" "${TEMP_CFG}"
-            sed -i "s/cluster: kubernetes$/cluster: cluster-$NODE/" "${TEMP_CFG}"
-            
-            # Rename User: kubernetes-admin -> user-$NODE
-            sed -i "s/name: kubernetes-admin$/name: user-$NODE/" "${TEMP_CFG}"
-            sed -i "s/user: kubernetes-admin$/user: user-$NODE/" "${TEMP_CFG}"
-            
-            # Rename Context: kubernetes-admin@kubernetes -> context-$NODE
-            # (The previous sed commands might have already altered the context definition lines partially, 
-            #  so we rebuild the context name purely via kubectl to be safe and clean)
-            
-            export KUBECONFIG="${TEMP_CFG}"
-            
-            # The current context name in the file might have changed due to seds, let's find it
-            CURRENT_CTX=$(kubectl config current-context)
-            
-            # Rename the context to something clean
-            kubectl config rename-context "${CURRENT_CTX}" "context-$NODE"
-            
-            # Verify the context checks out (points to new user/cluster names)
-            # kubectl config set-context "context-$NODE" --cluster="cluster-$NODE" --user="user-$NODE"
-            
-            # Merge with main config
-            echo "🔗 Merging into main configuration..."
-            
-            if [ -f "${LOCAL_KUBECONFIG}" ]; then
-                # We put the NEW config first in priority so its unique definitions take precedence if any collisions remain
-                KUBECONFIG="${TEMP_CFG}:${LOCAL_KUBECONFIG}" kubectl config view --flatten > "${LOCAL_KUBECONFIG}.merged"
-                mv "${LOCAL_KUBECONFIG}.merged" "${LOCAL_KUBECONFIG}"
-            else
-                mv "${TEMP_CFG}" "${LOCAL_KUBECONFIG}"
-            fi
-            
-            rm -f "${TEMP_CFG}"
-            echo "✨ Merged $NODE successfully."
-        else
-            echo "⚠️  Download failed or file empty for $NODE."
+    # ── Rename entities to avoid merge collisions ───────────────────────────
+    echo "  Renaming cluster / user / context to prevent collisions..."
+
+    # Read the actual names from the downloaded config (don't assume kubernetes/kubernetes-admin)
+    ORIG_CLUSTER=$(KUBECONFIG="$TEMP_CFG" kubectl config view \
+                    -o jsonpath='{.clusters[0].name}' 2>/dev/null)
+    ORIG_USER=$(KUBECONFIG="$TEMP_CFG" kubectl config view \
+                    -o jsonpath='{.users[0].name}' 2>/dev/null)
+    ORIG_CTX=$(KUBECONFIG="$TEMP_CFG" kubectl config current-context 2>/dev/null)
+
+    if [ -z "$ORIG_CLUSTER" ] || [ -z "$ORIG_USER" ] || [ -z "$ORIG_CTX" ]; then
+        echo "  Could not parse kubeconfig entries — skipping."
+        rm -f "$TEMP_CFG"
+        continue
+    fi
+
+    NEW_CLUSTER="cluster-${NODE}"
+    NEW_USER="user-${NODE}"
+    NEW_CTX="context-${NODE}"
+
+    # kubectl has no rename sub-command for clusters/users; sed is the right tool here.
+    # Anchoring with 'name:'/'cluster:'/'user:' + end-of-line avoids hitting cert data or URLs.
+    sed -i \
+        -e "s/name: ${ORIG_CLUSTER}$/name: ${NEW_CLUSTER}/" \
+        -e "s/cluster: ${ORIG_CLUSTER}$/cluster: ${NEW_CLUSTER}/" \
+        -e "s/name: ${ORIG_USER}$/name: ${NEW_USER}/" \
+        -e "s/user: ${ORIG_USER}$/user: ${NEW_USER}/" \
+        "$TEMP_CFG"
+
+    # kubectl config rename-context is safe to use for the context entry
+    KUBECONFIG="$TEMP_CFG" kubectl config rename-context "$ORIG_CTX" "$NEW_CTX"
+
+    # ── Merge into local config ─────────────────────────────────────────────
+    echo "  Merging into $LOCAL_KUBECONFIG..."
+
+    MERGED=$(mktemp "$HOME/.kube/merged.XXXXXX")
+
+    if [ -f "$LOCAL_KUBECONFIG" ] && [ -s "$LOCAL_KUBECONFIG" ]; then
+        # TEMP_CFG listed first so its entries take precedence on any name collision
+        if ! KUBECONFIG="${TEMP_CFG}:${LOCAL_KUBECONFIG}" \
+                kubectl config view --flatten > "$MERGED"; then
+            echo "  Merge failed — local config left unchanged."
+            rm -f "$TEMP_CFG" "$MERGED"
+            continue
         fi
     else
-         echo "❌ No connectivity or kubeconfig not found on $NODE."
+        cp "$TEMP_CFG" "$MERGED"
     fi
+
+    mv "$MERGED" "$LOCAL_KUBECONFIG"
+    rm -f "$TEMP_CFG"
+
+    echo "  Merged $NODE successfully."
 done
 
 echo "--------------------------------------------------"
-echo "🎉 Processing complete."
-echo "Current contexts:"
-kubectl config get-contexts
-
+echo "Done. Current contexts:"
+KUBECONFIG="$LOCAL_KUBECONFIG" kubectl config get-contexts
